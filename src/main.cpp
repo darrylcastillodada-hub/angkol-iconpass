@@ -1,4 +1,4 @@
-// iconpass - PROBE build v0.1
+// iconpass - PROBE build v0.2
 // Changes NOTHING in gameplay. It only watches how the game handles icon passing and writes what it sees to
 //   Android/data/com.t2ksports.nba2k20and/files/iconpass_probe.log
 // The log answers: where the Pass button is, whether "Pass held" survives a swipe, which logical buttons the
@@ -35,7 +35,7 @@ static char LOGP[220], NOCALLS[220];
 static pthread_mutex_t g_mu = PTHREAD_MUTEX_INITIALIZER;
 static std::atomic<int> g_lines{0};
 static uint64_t g_t0 = 0;
-static const int LOG_CAP = 6000;
+static const int LOG_CAP = 9000;
 static volatile const char *g_stage = "init";
 
 static uint64_t now_ms() {
@@ -102,22 +102,36 @@ static void install_crash_note() {
 #define PASSTHRU a0, a1, a2, a3, a4, a5, a6, a7
 typedef uint64_t (*Fn8)(ARGS);
 static Fn8 o_held, o_pressed, o_lbHeld, o_lbPressed, o_lbReleased, o_drawIcon, o_startPass, o_procReq, o_compTarget;
+static Fn8 o_showing, o_pcShould, o_ptShould;
 typedef uint64_t (*IIFn)(int, int);
 static IIFn fn_playerIcon = nullptr, fn_physFromLogical = nullptr;
+static std::atomic<int> c_btn{0}, c_draw{0}, c_start{0}, c_req{0}, c_comp{0}, c_icon{0}, c_held{0}, c_tEdge{0}, c_tMove{0};
 
-static std::atomic<int> g_held{0};              // last answer of InputGame_GetIconPassButtonHeld
-static std::atomic<int> g_sess{0};              // number of times icon-pass was held
-static uint64_t g_heldT0 = 0, g_heldEnd = 0;
-static void *g_targets[8];                      // distinct icon targets seen this hold, in the order the game draws them
-static int g_nTargets = 0;
-static std::atomic<int> c_btn{0}, c_draw{0}, c_start{0}, c_req{0}, c_comp{0}, c_touch{0}, c_pressed{0};
+// what v0.1 learned: while Pass is held the game calls Mvs_ComputePassTargetFromCommand every frame.
+// So "pass-target mode" = that function is being called (a gap of 300 ms ends it).
+static std::atomic<int> g_modeOn{0};
+static std::atomic<int> g_iconHeld{0};          // InputGame_GetIconPassButtonHeld (v0.1: never true on this build)
+static int g_modeN = 0, g_modeCalls = 0, g_nCt = 0;
+static uint64_t g_lastComp = 0, g_modeT0 = 0, g_modeEnd = 0;
+static uint64_t g_ct[8];                        // distinct targets the game returned in this hold, in order
+static uint64_t g_lastRet = 0, g_lastCmd = ~0ull, g_lastN = ~0ull, g_lastFlag = ~0ull;
+static void *g_drawT[8]; static int g_nDraw = 0;   // targets DrawPlayPassIcon was called for
 
-static int target_index(uint64_t p) { for (int i = 0; i < g_nTargets; i++) if ((uint64_t)g_targets[i] == p) return i; return -1; }
+static int ct_index(uint64_t p) { for (int i = 0; i < g_nCt; i++) if (g_ct[i] == p) return i; return -1; }
+static int draw_index(uint64_t p) { for (int i = 0; i < g_nDraw; i++) if ((uint64_t)g_drawT[i] == p) return i; return -1; }
+static const char *mode_tag() { return g_modeOn.load() ? "   [pass-target mode]" : ""; }
 
-// recent touch-downs, so we can tell where the Pass button is when "held" starts
+// recent touch-downs, so we can tell where a virtual button is when it fires
 struct Down { int id; float x, y; uint64_t t; };
 static Down g_ring[8]; static int g_ringN = 0;
 static void ring_push(int id, float x, float y) { g_ring[g_ringN & 7] = {id, x, y, now_ms()}; g_ringN++; }
+static void near_touch(const char *what) {
+  uint64_t t = now_ms();
+  for (int i = 0; i < 8 && i < g_ringN; i++) {
+    const Down &d = g_ring[(g_ringN - 1 - i) & 7];
+    if (t - d.t <= 500) plog("    %s: touch-down id=%d at x=%.0f y=%.0f (%llu ms earlier)", what, d.id, d.x, d.y, (unsigned long long)(t - d.t));
+  }
+}
 
 static void probe_calls(int ctrl) {
   if (access(NOCALLS, F_OK) == 0) { plog("probe: direct calls skipped (iconpass_probe_nocalls exists)"); return; }
@@ -131,87 +145,129 @@ static void probe_calls(int ctrl) {
     }
   }
 }
-static void held_begin(int ctrl) {
-  int s = g_sess.fetch_add(1) + 1;
-  g_heldT0 = now_ms(); g_nTargets = 0;
-  plog("==== ICON-PASS HELD begin #%d (controller %d)", s, ctrl);
-  for (int i = 0; i < 8 && i < g_ringN; i++) {
-    const Down &d = g_ring[(g_ringN - 1 - i) & 7];
-    uint64_t age = g_heldT0 - d.t;
-    if (age <= 700) plog("  touch-down candidate for the Pass button: id=%d x=%.0f y=%.0f (%llu ms before)", d.id, d.x, d.y, (unsigned long long)age);
-  }
-  if (s <= 2) probe_calls(ctrl);
+static void mode_begin(uint64_t player, uint64_t t) {
+  g_modeN++; g_modeT0 = t; g_modeCalls = 0; g_nCt = 0; g_nDraw = 0; g_lastRet = 0; g_lastCmd = g_lastN = g_lastFlag = ~0ull;
+  plog("==== PASS-TARGET MODE begin #%d (player=%p)", g_modeN, (void *)player);
+  near_touch("Pass button started by");
+  if (g_modeN <= 2) probe_calls(0);
 }
-static void held_end(int ctrl) {
-  g_heldEnd = now_ms();
-  char line[200]; int n = snprintf(line, sizeof line, "icon targets in draw order (%d):", g_nTargets);
-  for (int i = 0; i < g_nTargets; i++) n += snprintf(line + n, sizeof line - n, " %p", g_targets[i]);
-  plog("==== ICON-PASS HELD end (controller %d) after %llu ms | %s", ctrl, (unsigned long long)(g_heldEnd - g_heldT0), line);
+static void mode_end() {
+  if (!g_modeOn.exchange(0)) return;
+  g_modeEnd = now_ms();
+  char line[240]; int n = snprintf(line, sizeof line, "targets returned (%d):", g_nCt);
+  for (int i = 0; i < g_nCt && i < 8; i++) n += snprintf(line + n, sizeof line - n, " %p", (void *)g_ct[i]);
+  plog("==== PASS-TARGET MODE end #%d after %llu ms, %d calls | %s", g_modeN, (unsigned long long)(g_lastComp - g_modeT0), g_modeCalls, line);
 }
+static void tick() { if (g_modeOn.load() && now_ms() - g_lastComp > 300) mode_end(); }
 
 // ---------------------------------------------------------------- hooks on the game's functions
-static uint64_t h_held(ARGS) {
-  g_stage = "held";
-  uint64_t r = o_held(PASSTHRU);
-  int v = ((uint8_t)r) ? 1 : 0;
-  int prev = g_held.exchange(v);
-  if (v != prev) { if (v) held_begin((int)a0); else held_end((int)a0); }
-  return r;
-}
-static uint64_t h_pressed(ARGS) {
-  g_stage = "pressed";
-  uint64_t r = o_pressed(PASSTHRU);
-  if (((uint8_t)r) && allow(c_pressed, 60)) plog("icon-pass button PRESSED edge (controller %d)", (int)a0);
-  return r;
-}
-
-// logical digital buttons: remember each (function, controller, button, result, held?) the first time it shows up
-static uint64_t g_seen[4096];
-static bool first_seen(uint64_t key) {
-  uint32_t h = (uint32_t)((key * 0x9E3779B97F4A7C15ull) >> 40) & 4095;
-  for (int i = 0; i < 4096; i++) {
-    uint32_t j = (h + i) & 4095;
-    if (g_seen[j] == key) return false;
-    if (g_seen[j] == 0) { g_seen[j] = key; return true; }
+// small "log only when the value changes" table, keyed by (function, pointer)
+struct Chg { uint64_t key; int val; };
+static Chg g_chg[256];
+static bool changed(int fn, uint64_t ptr, int val) {
+  uint64_t key = ((uint64_t)fn << 56) | (ptr & 0x00ffffffffffffffull);
+  uint32_t h = (uint32_t)((key * 0x9E3779B97F4A7C15ull) >> 40) & 255;
+  for (int i = 0; i < 256; i++) {
+    Chg &c = g_chg[(h + i) & 255];
+    if (c.key == key) { if (c.val == val) return false; c.val = val; return true; }
+    if (c.key == 0) { c.key = key; c.val = val; return true; }
   }
   return false;
 }
+
+static uint64_t h_held(ARGS) {                  // InputGame_GetIconPassButtonHeld
+  g_stage = "held";
+  uint64_t r = o_held(PASSTHRU);
+  int v = ((uint8_t)r) ? 1 : 0;
+  if (g_iconHeld.exchange(v) != v && allow(c_held, 60)) plog("InputGame_GetIconPassButtonHeld(ctrl=%d) -> %d", (int)a0, v);
+  return r;
+}
+static uint64_t h_pressed(ARGS) {               // InputGame_GetIconPassButtonPressed
+  g_stage = "pressed";
+  uint64_t r = o_pressed(PASSTHRU);
+  if (((uint8_t)r) && allow(c_held, 60)) plog("InputGame_GetIconPassButtonPressed(ctrl=%d) -> 1", (int)a0);
+  return r;
+}
+
+// logical digital buttons: log every real change, never the idle polling
+static uint64_t g_edgeT[3][64];
+static uint8_t g_heldSt[64];
 static void note_btn(int fn, uint64_t ctrl, uint64_t btn, uint64_t r) {
-  int held = g_held.load(), res = ((uint8_t)r) ? 1 : 0;
-  if (!held && !res) return;                       // idle and false: nothing to learn
-  uint64_t key = (1ull << 63) | ((uint64_t)fn << 56) | ((uint64_t)held << 55) | ((uint64_t)res << 54) | ((ctrl & 0xff) << 40) | (uint32_t)btn;
-  if (first_seen(key) && allow(c_btn, 400)) {
-    static const char *N[3] = {"Held", "Pressed", "Released"};
-    plog("BUTTON IsLogicalDigitalButton%s(ctrl=%d, button=%d) -> %d%s", N[fn], (int)ctrl, (int)btn, res, held ? "   [icon-pass held]" : "");
+  if (btn >= 64) return;
+  int res = ((uint8_t)r) ? 1 : 0;
+  uint64_t t = now_ms();
+  if (fn == 0) {                                                   // Held: log changes only
+    if (g_heldSt[btn] != res) {
+      g_heldSt[btn] = (uint8_t)res;
+      if (allow(c_btn, 1200)) { plog("BUTTON %d held -> %d%s", (int)btn, res, mode_tag()); if (res) near_touch("it"); }
+    }
+  } else if (res) {                                                // Pressed / Released edges
+    if (t - g_edgeT[fn][btn] < 40) return;
+    g_edgeT[fn][btn] = t;
+    if (allow(c_btn, 1200)) { plog("BUTTON %d %s%s", (int)btn, fn == 1 ? "PRESSED " : "RELEASED", mode_tag()); if (fn == 1) near_touch("it"); }
   }
 }
-static uint64_t h_lbHeld(ARGS)     { g_stage = "lbHeld";     uint64_t r = o_lbHeld(PASSTHRU);     note_btn(0, a0, a1, r); return r; }
+static uint64_t h_lbHeld(ARGS)     { g_stage = "lbHeld";     uint64_t r = o_lbHeld(PASSTHRU);     note_btn(0, a0, a1, r); tick(); return r; }
 static uint64_t h_lbPressed(ARGS)  { g_stage = "lbPressed";  uint64_t r = o_lbPressed(PASSTHRU);  note_btn(1, a0, a1, r); return r; }
 static uint64_t h_lbReleased(ARGS) { g_stage = "lbReleased"; uint64_t r = o_lbReleased(PASSTHRU); note_btn(2, a0, a1, r); return r; }
 
-static uint64_t h_drawIcon(ARGS) {
+// icon visibility: which actors get a pass icon, and when
+static uint64_t h_showing(ARGS) {               // Bhv_IsPlayerShowingPassIcons(AI_PLAYER*)
+  g_stage = "showing";
+  uint64_t r = o_showing(PASSTHRU);
+  int v = ((uint8_t)r) ? 1 : 0;
+  if (changed(1, a0, v) && allow(c_icon, 600)) plog("ICONS Bhv_IsPlayerShowingPassIcons(player=%p) -> %d%s", (void *)a0, v, mode_tag());
+  return r;
+}
+static uint64_t h_pcShould(ARGS) {              // PASS_ICON_COMPONENT::ShouldShow(this, actor)
+  g_stage = "pcShould";
+  uint64_t r = o_pcShould(PASSTHRU);
+  int v = ((uint8_t)r) ? 1 : 0;
+  if (changed(2, a1, v) && allow(c_icon, 600)) plog("ICONS PASS_ICON_COMPONENT::ShouldShow(actor=%p) -> %d%s", (void *)a1, v, mode_tag());
+  return r;
+}
+static uint64_t h_ptShould(ARGS) {              // PASS_ICON_TEAM_STATE::ShouldShow(this, actor)
+  g_stage = "ptShould";
+  uint64_t r = o_ptShould(PASSTHRU);
+  int v = ((uint8_t)r) ? 1 : 0;
+  if (changed(3, a1, v) && allow(c_icon, 600)) plog("ICONS PASS_ICON_TEAM_STATE::ShouldShow(actor=%p) -> %d%s", (void *)a1, v, mode_tag());
+  return r;
+}
+static uint64_t h_drawIcon(ARGS) {              // PlayerIconManager_DrawPlayPassIcon(passer, target, arg)
   g_stage = "drawIcon";
-  if (target_index(a1) < 0 && g_nTargets < 8) {
-    int i = g_nTargets++; g_targets[i] = (void *)a1;
-    if (allow(c_draw, 150)) plog("ICON target #%d: actor=%p  (drawn for passer=%p, extra arg=%u)", i, (void *)a1, (void *)a0, (unsigned)a2);
+  if (draw_index(a1) < 0 && g_nDraw < 8) {
+    int i = g_nDraw++; g_drawT[i] = (void *)a1;
+    if (allow(c_draw, 200)) plog("ICON DRAWN #%d: target actor=%p (passer=%p, extra arg=%u)%s", i, (void *)a1, (void *)a0, (unsigned)a2, mode_tag());
   }
   return o_drawIcon(PASSTHRU);
 }
+
+// the passes themselves
 static uint64_t h_startPass(ARGS) {
   g_stage = "startPass";
-  if (allow(c_start, 200)) plog("PASS START  from=%p to=%p type=%u | icon-held=%d icon-target-index=%d", (void *)a0, (void *)a1, (unsigned)a2, g_held.load(), target_index(a1));
+  if (allow(c_start, 300)) plog("PASS START   from=%p to=%p type=%u | hold-target-#=%d drawn-icon-#=%d%s", (void *)a0, (void *)a1, (unsigned)a2, ct_index(a1), draw_index(a1), mode_tag());
   return o_startPass(PASSTHRU);
 }
 static uint64_t h_procReq(ARGS) {
   g_stage = "procReq";
-  if (allow(c_req, 200)) plog("PASS REQUEST actor=%p arg1=%d arg2=%d | icon-held=%d", (void *)a0, (int)a1, (int)a2, g_held.load());
+  if (allow(c_req, 300)) plog("PASS REQUEST actor=%p arg1=%d arg2=%d%s", (void *)a0, (int)a1, (int)a2, mode_tag());
   return o_procReq(PASSTHRU);
 }
-static uint64_t h_compTarget(ARGS) {
+static uint64_t h_compTarget(ARGS) {            // Mvs_ComputePassTargetFromCommand(player, command, n, flag) -> target
   g_stage = "compTarget";
   uint64_t r = o_compTarget(PASSTHRU);
-  if (allow(c_comp, 300)) plog("PASS TARGET FROM COMMAND player=%p command=%d n=%d flag=%d -> %p (icon-target-index=%d) | icon-held=%d",
-                               (void *)a0, (int)a1, (int)a2, (int)(uint8_t)a3, (void *)r, target_index(r), g_held.load());
+  uint64_t t = now_ms();
+  if (g_modeOn.load() && t - g_lastComp > 300) mode_end();
+  if (!g_modeOn.load() && !g_modeOn.exchange(1)) mode_begin(a0, t);
+  g_lastComp = t; g_modeCalls++;
+  int idx = ct_index(r);
+  if (idx < 0 && g_nCt < 8) { idx = g_nCt; g_ct[g_nCt++] = r; }
+  uint64_t cmd = (uint64_t)(int)a1, n = (uint64_t)(int)a2, fl = (uint8_t)a3;
+  if (r != g_lastRet || cmd != g_lastCmd || n != g_lastN || fl != g_lastFlag) {     // log only when something changes
+    g_lastRet = r; g_lastCmd = cmd; g_lastN = n; g_lastFlag = fl;
+    if (allow(c_comp, 500)) plog("TARGET player=%p command=%d n=%d flag=%d -> %p (target #%d of this hold, +%llu ms)", (void *)a0, (int)a1, (int)a2, (int)fl,
+                                 (void *)r, idx, (unsigned long long)(t - g_modeT0));
+  }
   return r;
 }
 
@@ -226,21 +282,21 @@ static void touch_note(AInputEvent *e) {
   int pi = (act & AMOTION_EVENT_ACTION_POINTER_INDEX_MASK) >> AMOTION_EVENT_ACTION_POINTER_INDEX_SHIFT;
   size_t n = AMotionEvent_getPointerCount(e);
   uint64_t t = now_ms();
+  tick();
   bool down = (a == AMOTION_EVENT_ACTION_DOWN || a == AMOTION_EVENT_ACTION_POINTER_DOWN);
   bool up = (a == AMOTION_EVENT_ACTION_UP || a == AMOTION_EVENT_ACTION_POINTER_UP || a == AMOTION_EVENT_ACTION_CANCEL);
   size_t idx = (a == AMOTION_EVENT_ACTION_DOWN || a == AMOTION_EVENT_ACTION_UP) ? 0 : (size_t)pi;
   if (idx >= n) idx = 0;
   if (down) ring_push(AMotionEvent_getPointerId(e, idx), AMotionEvent_getX(e, idx), AMotionEvent_getY(e, idx));
-  bool active = g_held.load() || (g_heldEnd && t - g_heldEnd < 1500);
-  if (!active) return;
-  if (down || up) {
-    if (allow(c_touch, 1200)) plog("TOUCH %s id=%d x=%.0f y=%.0f (%zu fingers)", down ? "DOWN" : "UP  ", AMotionEvent_getPointerId(e, idx),
-                                    AMotionEvent_getX(e, idx), AMotionEvent_getY(e, idx), n);
-  } else if (a == AMOTION_EVENT_ACTION_MOVE && t - g_lastMoveLog >= 100) {
+  bool active = g_modeOn.load() || (g_modeEnd && t - g_modeEnd < 1500);
+  if (down || up) {                                                 // every touch edge is logged (this is how we learn the button positions)
+    if (allow(c_tEdge, 700)) plog("TOUCH %s id=%d x=%.0f y=%.0f (%zu fingers)%s", down ? "DOWN" : "UP  ", AMotionEvent_getPointerId(e, idx),
+                                  AMotionEvent_getX(e, idx), AMotionEvent_getY(e, idx), n, mode_tag());
+  } else if (active && a == AMOTION_EVENT_ACTION_MOVE && t - g_lastMoveLog >= 100) {
     g_lastMoveLog = t;
     char line[260]; int k = snprintf(line, sizeof line, "TOUCH move:");
     for (size_t i = 0; i < n && i < 4; i++) k += snprintf(line + k, sizeof line - k, " id%d(%.0f,%.0f)", AMotionEvent_getPointerId(e, i), AMotionEvent_getX(e, i), AMotionEvent_getY(e, i));
-    if (allow(c_touch, 1200)) plog("%s", line);
+    if (allow(c_tMove, 900)) plog("%s%s", line, mode_tag());
   }
 }
 static int32_t h_getEvent(AInputQueue *q, AInputEvent **ev) {
@@ -323,6 +379,9 @@ static void *installer(void *) {
     {"_Z13Mvs_StartPassP12AI_NBA_ACTORS0_j",                                          (void *)h_startPass,  (void **)&o_startPass},
     {"_Z22Mvs_ProcessPassRequestP12AI_NBA_ACTORii",                                   (void *)h_procReq,    (void **)&o_procReq},
     {"_Z32Mvs_ComputePassTargetFromCommandP9AI_PLAYER11CON_COMMANDi5_bool",           (void *)h_compTarget, (void **)&o_compTarget},
+    {"_Z28Bhv_IsPlayerShowingPassIconsP9AI_PLAYER",                                   (void *)h_showing,    (void **)&o_showing},
+    {"_ZN19PASS_ICON_COMPONENT10ShouldShowEP12AI_NBA_ACTOR",                          (void *)h_pcShould,   (void **)&o_pcShould},
+    {"_ZN20PASS_ICON_TEAM_STATE10ShouldShowEP12AI_NBA_ACTOR",                         (void *)h_ptShould,   (void **)&o_ptShould},
   };
   int ok = 0;
   for (const Hk &k : list) {
@@ -344,7 +403,7 @@ __attribute__((constructor)) static void iconpass_init() {
   init_paths();
   char md[PROP_VALUE_MAX] = "?", sdk[PROP_VALUE_MAX] = "?";
   __system_property_get("ro.product.model", md); __system_property_get("ro.build.version.sdk", sdk);
-  plog("iconpass probe v0.1 loaded | device %s | android sdk %s | gameplay is NOT changed by this build", md, sdk);
+  plog("iconpass probe v0.2 loaded | device %s | android sdk %s | gameplay is NOT changed by this build", md, sdk);
   install_crash_note();
   pthread_t th; pthread_create(&th, nullptr, installer, nullptr); pthread_detach(th);
 }
